@@ -5,7 +5,7 @@
 
 A graph-first, native Mac system monitor, in early implementation.
 
-**Development version:** v<!-- version -->0.6.1<!-- /version -->
+**Development version:** v<!-- version -->0.7.0<!-- /version -->
 
 Overview opens with compact resource cards, recent trends, active alerts
 and the busiest apps. The sidebar opens detailed CPU, Memory, GPU, Storage,

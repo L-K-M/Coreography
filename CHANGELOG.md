@@ -6,6 +6,8 @@ annotated `vX.Y.Z` cut by `scripts/release.sh`.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
 ### Fixed
 - The System Overview widget's readings are larger, and its values no
   longer shrink below the size of their labels.
