@@ -334,6 +334,8 @@ public actor HistoryStore {
 
     private func write(_ samples: [HistorySample], ledger: [LedgerInterval], now: Date) throws {
         try connection.transaction {
+            let samples = Self.lastReadings(samples)
+            let replaced = try existingReadings(samples)
             try connection.run(
                 "INSERT OR REPLACE INTO samples(metric, t, value, availability) VALUES (?, ?, ?, ?)",
                 rows: samples.map { sample in
@@ -345,8 +347,8 @@ public actor HistoryStore {
                 }
             )
             try insert(ledger)
-            try rollUp(samples, into: .day)
-            try rollUp(samples, into: .month)
+            try rollUp(samples, replacing: replaced, into: .day)
+            try rollUp(samples, replacing: replaced, into: .month)
             try prune(before: now.addingTimeInterval(-plan.recent))
             try pruneDay(before: now.addingTimeInterval(-plan.day))
             try pruneMonth(before: now.addingTimeInterval(-plan.month))
@@ -476,19 +478,80 @@ public actor HistoryStore {
         appIDs.removeAll()
     }
 
-    /// Fold a batch into one tier's buckets, combining with what earlier
-    /// batches put in the same bucket. Readings without values are left out.
-    private func rollUp(_ samples: [HistorySample], into tier: RollupTier) throws {
+    /// Use the same key as SQLite. Keep the last value, including an explicit gap.
+    private struct ReadingKey: Hashable {
+        let metric: Int
+        let time: Double
+    }
+
+    private static func lastReadings(_ samples: [HistorySample]) -> [HistorySample] {
+        var seen = Set<ReadingKey>()
+        return samples.reversed().filter { sample in
+            seen.insert(ReadingKey(metric: sample.metric.rawValue, time: sample.time.timeIntervalSince1970)).inserted
+        }.reversed()
+    }
+
+    /// Only a previous non-null value has contributed to a bucket. Batch the
+    /// primary-key lookups and stay below SQLite's older 999-parameter limit.
+    private func existingReadings(_ samples: [HistorySample]) throws -> [ReadingKey] {
+        var found: [ReadingKey] = []
+        for start in stride(from: 0, to: samples.count, by: 400) {
+            let batch = samples[start..<min(start + 400, samples.count)]
+            let pairs = Array(repeating: "(?, ?)", count: batch.count).joined(separator: ",")
+            let rows = try connection.query(
+                "SELECT metric, t FROM samples WHERE (metric, t) IN (VALUES \(pairs)) AND value IS NOT NULL",
+                batch.flatMap { [.integer(Int64($0.metric.rawValue)), .real($0.time.timeIntervalSince1970)] }
+            )
+            for row in rows {
+                if case .integer(let metric) = row[0], case .real(let time) = row[1] {
+                    found.append(ReadingKey(metric: Int(metric), time: time))
+                }
+            }
+        }
+        return found
+    }
+
+    /// Rebuild just the buckets that lost readings. Other buckets still use
+    /// incremental updates, including those whose raw history has expired.
+    private func rollUp(_ samples: [HistorySample], replacing old: [ReadingKey], into tier: RollupTier) throws {
         struct Key: Hashable { let metric: Int; let bucket: Double }
+        func key(_ metric: Int, _ time: Double) -> Key {
+            Key(metric: metric, bucket: (time / tier.bucket).rounded(.down) * tier.bucket)
+        }
+        var changes: [Key: Int] = [:]
+        for reading in old {
+            changes[key(reading.metric, reading.time), default: 0] -= 1
+        }
         var buckets: [Key: (minimum: Double, maximum: Double, total: Double, count: Int64)] = [:]
         for sample in samples {
             guard let value = sample.value else { continue }
-            let bucket = (sample.time.timeIntervalSince1970 / tier.bucket).rounded(.down) * tier.bucket
-            let key = Key(metric: sample.metric.rawValue, bucket: bucket)
+            let key = key(sample.metric.rawValue, sample.time.timeIntervalSince1970)
+            if changes[key] != nil {
+                changes[key, default: 0] += 1
+                continue
+            }
             if let current = buckets[key] {
                 buckets[key] = (min(current.minimum, value), max(current.maximum, value), current.total + value, current.count + 1)
             } else {
                 buckets[key] = (value, value, value, 1)
+            }
+        }
+        for (key, delta) in changes {
+            let id: [SQLiteValue] = [.integer(Int64(key.metric)), .real(key.bucket)]
+            let rows = try connection.query("""
+                SELECT count(value), min(value), max(value), total(value),
+                       (SELECT count FROM \(tier.table) WHERE metric = ? AND t = ?)
+                FROM samples WHERE metric = ? AND t >= ? AND t < ?
+                """, id + id + [.real(key.bucket + tier.bucket)])
+            guard let row = rows.first, case .integer(let count) = row[0] else { continue }
+            // A partly expired bucket can contain an extremum that no longer
+            // exists in Recent. Roll back instead of discarding those readings.
+            if case .integer(let previous) = row[4], previous + Int64(delta) > count {
+                throw HistoryStoreError.storage("Cannot replace a reading in a partly expired history bucket.")
+            }
+            try connection.run("DELETE FROM \(tier.table) WHERE metric = ? AND t = ?", rows: [id])
+            if case .real(let minimum) = row[1], case .real(let maximum) = row[2], case .real(let total) = row[3] {
+                buckets[key] = (minimum, maximum, total, count)
             }
         }
         try connection.run("""
